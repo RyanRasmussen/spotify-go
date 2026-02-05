@@ -122,7 +122,7 @@ func SpotifyPlaylistSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, "Successefully added %d songs to playlist '%s'", len(newSongs), playlistName)
+	fmt.Fprintf(w, "Successfully added %d songs to playlist '%s'", len(newSongs), playlistName)
 }
 
 // getAccessToken exchanges refresh token for access token
@@ -264,10 +264,10 @@ func getCurrentMonthlyPlaylistName() string {
 	return now.Format("January '06")
 }
 
-// getOrCreatePlaylist finds existing playlist or creates new one
+// getOrCreatePlaylist finds existing monthly playlist or creates a new one
 func getOrCreatePlaylist(ctx context.Context, accessToken, userID, playlistName string) (*Playlist, error) {
-	// Search for existing playlist
-	apiURL := fmt.Sprintf("https://api.spotify.com/v1/users/%s/playlists?limit=50", userID)
+	// Search for existing playlist that matches this month's name
+	apiURL := "https://api.spotify.com/v1/me/playlists?limit=50"
 
 	for apiURL != "" {
 		req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
@@ -280,21 +280,23 @@ func getOrCreatePlaylist(ctx context.Context, accessToken, userID, playlistName 
 		if err != nil {
 			return nil, err
 		}
-		defer resp.Body.Close()
 
 		var result map[string]interface{}
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			resp.Body.Close()
 			return nil, err
 		}
+		resp.Body.Close()
 
 		items, ok := result["items"].([]interface{})
 		if ok {
 			for _, item := range items {
 				itemMap := item.(map[string]interface{})
-				if itemMap["name"].(string) == playlistName {
+				name, _ := itemMap["name"].(string)
+				if name == playlistName {
 					return &Playlist{
-						ID: itemMap["id"].(string),
-						Name: itemMap["name"].(string),
+						ID:   itemMap["id"].(string),
+						Name: name,
 					}, nil
 				}
 			}
@@ -308,16 +310,16 @@ func getOrCreatePlaylist(ctx context.Context, accessToken, userID, playlistName 
 		}
 	}
 
-	// Create new playlist
-	return createPlaylist(ctx, accessToken, userID, playlistName)
+	// Create new playlist if none matched
+	return createPlaylist(ctx, accessToken, playlistName)
 }
 
-// CreatePlaylist creates a new Spotify playlist
-func createPlaylist(ctx context.Context, accessToken, userID, playlistName string) (*Playlist, error) {
+// createPlaylist creates a new Spotify playlist for the current user
+func createPlaylist(ctx context.Context, accessToken, playlistName string) (*Playlist, error) {
 	body := map[string]interface{}{
-		"name": playlistName,
+		"name":        playlistName,
 		"description": "Auto-generated playlist for liked songs",
-		"public": false,
+		"public":      false,
 	}
 
 	jsonBody, err := json.Marshal(body)
@@ -325,7 +327,7 @@ func createPlaylist(ctx context.Context, accessToken, userID, playlistName strin
 		return nil, err
 	}
 
-	apiURL := fmt.Sprintf("https://api.spotify.com/v1/users/%s/playlists", userID)
+	apiURL := "https://api.spotify.com/v1/me/playlists"
 	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, strings.NewReader(string(jsonBody)))
 	if err != nil {
 		return nil, err
@@ -346,7 +348,7 @@ func createPlaylist(ctx context.Context, accessToken, userID, playlistName strin
 	}
 
 	return &Playlist{
-		ID: result["id"].(string),
+		ID:   result["id"].(string),
 		Name: result["name"].(string),
 	}, nil
 }
