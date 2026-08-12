@@ -1,6 +1,13 @@
 // oauth_manual.go
 // WSL-friendly version - no local server needed
-// go run oauth_manual.go
+// go run oauth_setup.go
+//
+// Excluded from the package build: this is a standalone `package main` helper
+// living alongside `package spotifyplaylistsync`, which would otherwise break
+// `go build ./...`. Naming the file explicitly on the command line bypasses the
+// constraint, so `go run oauth_setup.go` still works.
+
+//go:build ignore
 
 package main
 

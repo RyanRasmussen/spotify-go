@@ -8,7 +8,7 @@ Automatically sync your Spotify liked songs to monthly playlists (e.g., "October
 - ⚡ Runs every 15 minutes (configurable)
 - 🔄 Only adds songs liked in the current month
 - 🚫 Automatically de-duplicates - won't add songs already in the playlist
-- 🔁 Reuses existing monthly playlists - won't create duplicates
+- 🔁 Remembers each month's playlist ID in Cloud Storage - won't create duplicates
 - 📦 Serverless deployment on Google Cloud Platform
 - 💰 Runs entirely within GCP free tier
 - 🔒 Secure credential storage with Secret Manager
@@ -17,10 +17,23 @@ Automatically sync your Spotify liked songs to monthly playlists (e.g., "October
 
 1. Cloud Scheduler triggers a Cloud Function every 15 minutes
 2. Function fetches your liked songs from the current month
-3. Searches for existing monthly playlist (e.g., "February '26") or creates a new one if it doesn't exist
-4. Compares liked songs with tracks already in the playlist
-5. Adds only new songs that aren't already in the playlist (prevents duplicates)
-6. Repeats automatically throughout the month, reusing the same playlist
+3. Looks up this month's playlist ID in a Cloud Storage object (`playlists/YYYY-MM`)
+4. On a cache miss only, searches your library by name and adopts a match, or creates a
+   playlist if there is none — then records the ID so later runs skip the search entirely
+5. Compares liked songs with tracks already in the playlist
+6. Adds only new songs that aren't already in the playlist (prevents duplicates)
+7. Repeats automatically throughout the month, reusing the same playlist
+
+Step 3 is what keeps the playlist stable. Re-deriving the playlist by name on every run is
+what previously produced duplicates: a missing scope or a rate-limited API call made the
+search come up empty, and the function created a fresh playlist. The stored ID removes that
+whole class of failure. If Cloud Storage is unreachable, the run fails rather than falling
+back to a search — the mapping is treated as the source of truth, not a cache.
+
+The function never deletes or unfollows a playlist. It abandons a stored ID only when
+Spotify returns a 404 confirming the playlist is gone; any other error leaves the mapping
+alone. This matters if you download the monthly playlist for offline use — the function
+will not silently start writing to a different one.
 
 ## Quick Start
 
@@ -50,7 +63,7 @@ cd spotify-playlist-sync
 
    - Create app at [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)
    - Note your Client ID and Client Secret
-   - Set redirect URI to `http://localhost:8080/callback`
+   - Set redirect URI to `http://127.0.0.1:8080/callback`
 
 4. **Run OAuth setup**
 
@@ -93,17 +106,21 @@ gcloud scheduler jobs update http spotify-sync-scheduler \
 
 ### Change Playlist Name Format
 
-Edit `getCurrentMonthlyPlaylistName()` in `main.go`:
+Edit `monthlyPlaylistName()` in `main.go`:
 
 ```go
 // Current: "October '25"
-return now.Format("January '06")
+return t.Format("January '06")
 
 // Other options:
-return now.Format("01/2006")             // "10/2025"
-return now.Format("2006-01")             // "2025-10"
-return "Liked - " + now.Format("Jan 06") // "Liked - Oct 25"
+return t.Format("01/2006")             // "10/2025"
+return t.Format("2006-01")             // "2025-10"
+return "Liked - " + t.Format("Jan 06") // "Liked - Oct 25"
 ```
+
+Changing the format mid-month only affects playlists the function has not already
+recorded. Months already present in the state bucket keep using their stored playlist ID
+regardless of what the name would now render as — the stored ID wins over the name.
 
 ### Playlist Privacy
 
@@ -155,6 +172,7 @@ This project runs **completely free** within GCP's free tier:
 - **Cloud Functions**: 2M invocations/month free (we use ~2,880)
 - **Cloud Scheduler**: 3 jobs free (we use 1)
 - **Secret Manager**: 6 secrets free (we use 3)
+- **Cloud Storage**: 50k reads + 5k writes/month free (we use ~2,880 reads and 1–2 writes)
 
 **Total monthly cost: $0**
 
@@ -178,11 +196,23 @@ Since **July 20, 2026**, Spotify [expires and rotates refresh tokens](https://de
 
 ### Duplicate playlists being created
 
-If the function keeps creating new playlists instead of reusing existing ones, check that:
-1. Your refresh token has the `playlist-read-private` scope
-2. The playlist name format matches exactly (check for typos or formatting differences)
-3. The playlists are owned by the same Spotify account that authorized the app
-4. Deploy with `--max-instances=1` and `--concurrency=1` so overlapping runs (e.g. scheduler + manual trigger) can't each create a new playlist
+Each month's playlist ID is recorded in a Cloud Storage object
+(`gs://${PROJECT_ID}-spotify-sync/playlists/YYYY-MM`) and read back on every subsequent run,
+so the function should never create a second playlist for a month it already knows about.
+
+If duplicates still appear:
+
+1. Check what the function is actually using:
+   `gcloud storage cat gs://${PROJECT_ID}-spotify-sync/playlists/$(date -u +%Y-%m)`
+2. If that object is missing, the function fell back to searching your library by name.
+   That search needs the `playlist-read-private` scope — without it, private playlists are
+   invisible and the search always comes up empty. Re-run `oauth_setup.go` granting all scopes.
+3. Deploy with `--max-instances=1` and `--concurrency=1`. The design assumes serial execution.
+4. Fastest fix for the current month: write the correct playlist ID to the state object
+   yourself — see "Repairing the Playlist Mapping" in `DEPLOYMENT_GUIDE.md` (5.3).
+
+**The function never deletes or unfollows a playlist.** Removing duplicates is always a manual
+step in the Spotify client, so a playlist you downloaded for offline use can't disappear on you.
 
 ### Function not running
 

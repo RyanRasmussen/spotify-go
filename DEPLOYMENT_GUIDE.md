@@ -77,6 +77,7 @@ gcloud services enable cloudfunctions.googleapis.com
 gcloud services enable cloudscheduler.googleapis.com
 gcloud services enable secretmanager.googleapis.com
 gcloud services enable cloudbuild.googleapis.com
+gcloud services enable storage.googleapis.com
 ```
 
 ### 2.2 Store Secrets in Secret Manager
@@ -119,6 +120,35 @@ gcloud secrets add-iam-policy-binding spotify-refresh-token \
 
 > If you deploy with a custom `--service-account`, grant the role to that account instead.
 
+### 2.4 Create the Playlist State Bucket
+
+The function records which playlist belongs to which month in a Cloud Storage bucket,
+one tiny text object per month. This is what stops it creating duplicate playlists:
+after the first run of a month, it reads the ID back instead of re-deriving it by
+searching your library.
+
+```bash
+PROJECT_ID=$(gcloud config get-value project)
+
+gcloud storage buckets create gs://${PROJECT_ID}-spotify-sync \
+  --location=us-central1 \
+  --uniform-bucket-level-access
+```
+
+Grant the runtime service account access. It needs `objectAdmin` rather than
+`objectCreator` because it deletes the mapping when Spotify confirms with a 404 that
+a playlist is gone — that delete only ever targets the **state object**, never a
+playlist:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://${PROJECT_ID}-spotify-sync \
+  --member="serviceAccount:${RUNTIME_SA}" \
+  --role="roles/storage.objectAdmin"
+```
+
+Storage stays inside the free tier: roughly 2,880 reads and 1–2 writes per month
+against free allowances of 50,000 and 5,000 respectively.
+
 ---
 
 ## Part 3: Deploy Cloud Function
@@ -153,13 +183,26 @@ gcloud functions deploy spotify-playlist-sync \
   --trigger-http \
   --allow-unauthenticated \
   --set-secrets='SPOTIFY_CLIENT_ID=spotify-client-id:latest,SPOTIFY_CLIENT_SECRET=spotify-client-secret:latest,SPOTIFY_REFRESH_TOKEN=spotify-refresh-token:latest' \
+  --set-env-vars="PLAYLIST_STATE_BUCKET=${PROJECT_ID}-spotify-sync" \
   --timeout=60s \
   --memory=256MB \
   --max-instances=1 \
   --concurrency=1
 ```
 
-**Preventing duplicate playlists:** `--max-instances=1` and `--concurrency=1` ensure only one invocation runs at a time. Without this, overlapping runs (e.g. scheduler + manual trigger) can each create a new playlist before any sees the other. If you already deployed without these flags, redeploy with the same command above (including the two new flags) to apply them.
+`PLAYLIST_STATE_BUCKET` is optional — the function defaults to
+`${GOOGLE_CLOUD_PROJECT}-spotify-sync`, which is the bucket created in step 2.4. Set it
+explicitly if you named the bucket something else.
+
+**Preventing duplicate playlists:** the primary mechanism is the state bucket — the
+month's playlist ID is read from Cloud Storage rather than re-derived by searching your
+library. `--max-instances=1` and `--concurrency=1` are still required: they make
+execution serial, which the design assumes. Keep both flags. If you already deployed
+without them, redeploy with the command above to apply them.
+
+If the state bucket is unreachable, the function returns a 500 and creates nothing. That
+is deliberate — falling back to a library search is what produced duplicates in the first
+place, so a storage outage fails loudly instead of degrading quietly.
 
 **Note the function URL** from the output - you'll need it for the scheduler.
 
@@ -258,7 +301,41 @@ gcloud scheduler jobs describe spotify-sync-scheduler \
   --location=us-central1
 ```
 
-### 5.3 Cost Estimation
+### 5.3 Repairing the Playlist Mapping
+
+The month → playlist mapping is a plain text object: the first line is the playlist ID,
+the second is the display name. Rewriting it by hand is the escape hatch for anything the
+function gets wrong.
+
+```bash
+PROJECT_ID=$(gcloud config get-value project)
+
+# See which playlist the function is currently writing to
+gcloud storage cat gs://${PROJECT_ID}-spotify-sync/playlists/$(date -u +%Y-%m)
+
+# List every month on record
+gcloud storage ls gs://${PROJECT_ID}-spotify-sync/playlists/
+```
+
+To point a month at a different playlist, get its ID from the Spotify client
+(right-click the playlist → Share → Copy link; the ID is the path segment after
+`/playlist/`), then overwrite the object:
+
+```bash
+printf '3xY2kAbCdEf1234567890\nAugust '"'"'26\n' \
+  | gcloud storage cp - gs://${PROJECT_ID}-spotify-sync/playlists/2026-08
+```
+
+**The function never deletes or unfollows a Spotify playlist.** Cleaning up duplicates is
+always a manual step in the Spotify client. The only thing it deletes is the state object
+itself, and only when Spotify returns a 404 confirming the playlist is gone. Every other
+error — a 429, a 5xx, a network blip — fails the run and leaves the mapping untouched,
+because silently repointing at a different playlist would break an offline download.
+
+Seeding a month in advance is also legitimate: write the object before the first run of
+the month and the function will adopt that playlist rather than creating one.
+
+### 5.4 Cost Estimation
 
 **Cloud Functions (Gen 2):**
 - 15-min intervals = 96 invocations/day = ~2,880/month
@@ -273,6 +350,11 @@ gcloud scheduler jobs describe spotify-sync-scheduler \
 **Secret Manager:**
 - 3 secrets
 - Free tier: 6 secrets
+- Cost: **FREE**
+
+**Cloud Storage (playlist state):**
+- ~2,880 reads/month (free tier: 50,000 Class B ops) and 1–2 writes/month (free tier: 5,000 Class A ops)
+- A few dozen bytes stored per month
 - Cost: **FREE**
 
 **Total monthly cost: $0** (within free tier limits)
@@ -320,14 +402,26 @@ gcloud functions logs read spotify-playlist-sync \
 - Like a song on Spotify and wait for next scheduler run
 
 **Duplicate playlists being created**
-- **Most common cause:** Missing `playlist-read-private` scope
-- Solution: Re-run `oauth_setup.go` and make sure to grant **all** requested permissions
-- Update the refresh token secret with the new token
-- The function will now find and reuse existing monthly playlists instead of creating duplicates
+- Once a month's ID is recorded in the state bucket, the function reuses it and stops
+  searching by name, so duplicates should not recur. Check what it is using:
+  `gcloud storage cat gs://${PROJECT_ID}-spotify-sync/playlists/$(date -u +%Y-%m)`
+- If that object is missing, the function falls back to a name search for that month.
+  The usual reason a search fails to find your playlist is a missing
+  `playlist-read-private` scope — private playlists are invisible without it. Re-run
+  `oauth_setup.go`, grant **all** requested permissions, and update the refresh token secret.
+- Seed the object by hand (see 5.3) to end the problem immediately for the current month.
 
-**"Failed to get/create playlist"**
+**Function picked the wrong playlist / logs show "N playlists named ... are owned by"**
+- This only happens on a cache miss when duplicates already exist. The function adopts the
+  one with the most tracks and logs every candidate.
+- Fix it by writing the ID you want to the state object (see 5.3). The next run uses it.
+
+**"Failed to resolve playlist"**
 - Check that your refresh token has `playlist-modify-private` and `playlist-modify-public` scopes
 - Verify your Spotify account can create playlists (check account limits)
+- If the message mentions the state bucket, confirm the bucket exists and the runtime
+  service account has `roles/storage.objectAdmin` on it (step 2.4). The function fails
+  rather than guessing when it cannot read the mapping.
 
 ---
 
@@ -371,6 +465,9 @@ gcloud functions delete spotify-playlist-sync --region=us-central1 --gen2
 gcloud secrets delete spotify-client-id
 gcloud secrets delete spotify-client-secret
 gcloud secrets delete spotify-refresh-token
+
+# Delete the playlist state bucket (your playlists are not affected)
+gcloud storage rm --recursive gs://$(gcloud config get-value project)-spotify-sync
 
 # Delete project (if desired)
 gcloud projects delete spotify-sync-PROJECT_ID
