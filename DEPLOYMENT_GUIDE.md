@@ -98,6 +98,27 @@ echo -n "your_refresh_token_here" | gcloud secrets create spotify-refresh-token 
   --replication-policy="automatic"
 ```
 
+### 2.3 Allow the Function to Persist Rotated Refresh Tokens
+
+As of **July 20, 2026**, Spotify [rotates refresh tokens](https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration):
+a refresh may return a **new** `refresh_token` that must be saved, or the old one
+stops working. The function writes the rotated token back as a new version of the
+`spotify-refresh-token` secret, so its runtime service account needs write access
+(the `--set-secrets` mount below only grants read).
+
+```bash
+# Gen2 functions run on Cloud Run using the Compute Engine default service account
+PROJECT_NUMBER=$(gcloud projects describe $(gcloud config get-value project) --format='value(projectNumber)')
+RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+
+# Allow adding new versions of the refresh-token secret
+gcloud secrets add-iam-policy-binding spotify-refresh-token \
+  --member="serviceAccount:${RUNTIME_SA}" \
+  --role="roles/secretmanager.secretVersionAdder"
+```
+
+> If you deploy with a custom `--service-account`, grant the role to that account instead.
+
 ---
 
 ## Part 3: Deploy Cloud Function
@@ -125,7 +146,7 @@ cd spotify-playlist-sync
 # Deploy the Cloud Function
 gcloud functions deploy spotify-playlist-sync \
   --gen2 \
-  --runtime=go121 \
+  --runtime=go125 \
   --region=us-central1 \
   --source=. \
   --entry-point=SpotifyPlaylistSync \
@@ -133,8 +154,12 @@ gcloud functions deploy spotify-playlist-sync \
   --allow-unauthenticated \
   --set-secrets='SPOTIFY_CLIENT_ID=spotify-client-id:latest,SPOTIFY_CLIENT_SECRET=spotify-client-secret:latest,SPOTIFY_REFRESH_TOKEN=spotify-refresh-token:latest' \
   --timeout=60s \
-  --memory=256MB
+  --memory=256MB \
+  --max-instances=1 \
+  --concurrency=1
 ```
+
+**Preventing duplicate playlists:** `--max-instances=1` and `--concurrency=1` ensure only one invocation runs at a time. Without this, overlapping runs (e.g. scheduler + manual trigger) can each create a new playlist before any sees the other. If you already deployed without these flags, redeploy with the same command above (including the two new flags) to apply them.
 
 **Note the function URL** from the output - you'll need it for the scheduler.
 
@@ -279,9 +304,16 @@ gcloud functions logs read spotify-playlist-sync \
 - Check function has access to secrets
 
 **"Failed to get access token"**
-- Refresh token may have expired - regenerate using `oauth_setup.go`
+- If the error mentions **`invalid_grant`**, the refresh token expired or was revoked.
+  Since July 20, 2026, Spotify refresh tokens expire ~6 months after the original
+  authorization (refreshing does **not** reset the timer), so periodic re-auth is
+  required. Re-run `oauth_setup.go` and store the new token:
+  `echo -n "new_token" | gcloud secrets versions add spotify-refresh-token --data-file=-`
 - Make sure you granted all OAuth scopes when authorizing
-- Update the secret: `echo -n "new_token" | gcloud secrets versions add spotify-refresh-token --data-file=-`
+- Confirm the function can **write** rotated tokens (see step 2.3). If the logs show
+  "Spotify rotated the refresh token but Secret Manager is unavailable", the
+  `secretVersionAdder` role or `GOOGLE_CLOUD_PROJECT` is missing — grant/set it,
+  then reseed the token once as above.
 
 **"No liked songs found"**
 - This is normal if you haven't liked any songs this month yet
@@ -317,7 +349,9 @@ gcloud functions deploy spotify-playlist-sync \
   --allow-unauthenticated \
   --set-secrets='SPOTIFY_CLIENT_ID=spotify-client-id:latest,SPOTIFY_CLIENT_SECRET=spotify-client-secret:latest,SPOTIFY_REFRESH_TOKEN=spotify-refresh-token:latest' \
   --timeout=60s \
-  --memory=256MB
+  --memory=256MB \
+  --max-instances=1 \
+  --concurrency=1
 ```
 
 **Note:** The deployment process will automatically rebuild your function. You don't need to run `go build` or update `go.mod` manually - Cloud Functions handles this during deployment.

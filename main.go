@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
+	secretmanager "cloud.google.com/go/secretmanager/apiv1"
+	secretmanagerpb "cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
 	"github.com/GoogleCloudPlatform/functions-framework-go/functions"
 )
 
@@ -26,6 +30,10 @@ type SpotifyTokenResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType string `json:"token_type"`
 	ExpiresIn int `json:"expires_in"`
+	// RefreshToken is set when Spotify rotates the refresh token during a refresh.
+	// As of 2026-07-20 Spotify may rotate refresh tokens, and clients must persist
+	// the new value. See https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration
+	RefreshToken string `json:"refresh_token"`
 }
 
 // Track represents a Spotify track
@@ -57,17 +65,56 @@ func SpotifyPlaylistSync(w http.ResponseWriter, r *http.Request) {
 		ClientSecret: os.Getenv("SPOTIFY_CLIENT_SECRET"),
 		RefreshToken: os.Getenv("SPOTIFY_REFRESH_TOKEN"),
 	}
-	
-	if config.ClientID == "" || config.ClientSecret == "" || config.RefreshToken == "" {
+
+	if config.ClientID == "" || config.ClientSecret == "" {
 		http.Error(w, "Missing Spotify credentials in environment variables", http.StatusInternalServerError)
 		return
 	}
 
+	// Spotify now rotates refresh tokens, so the source of truth is the
+	// Secret Manager secret (read latest here, write new versions on rotation).
+	// The env var is only a bootstrap fallback for local runs.
+	secretName := refreshTokenSecretName()
+	projectID, err := resolveProjectID(ctx)
+	var smClient *secretmanager.Client
+	if err != nil {
+		log.Printf("warning: %v; falling back to SPOTIFY_REFRESH_TOKEN env var (rotated tokens will not persist)", err)
+	} else if smClient, err = secretmanager.NewClient(ctx); err != nil {
+		log.Printf("warning: could not create Secret Manager client: %v; falling back to env var", err)
+		smClient = nil
+	} else {
+		defer smClient.Close()
+		if latest, rerr := readLatestRefreshToken(ctx, smClient, projectID, secretName); rerr != nil {
+			log.Printf("warning: could not read latest '%s' secret: %v; falling back to env var", secretName, rerr)
+		} else if latest != "" {
+			config.RefreshToken = latest
+		}
+	}
+
+	if config.RefreshToken == "" {
+		http.Error(w, "Missing Spotify refresh token", http.StatusInternalServerError)
+		return
+	}
+
 	// Get Access token
-	accessToken, err := getAccessToken(ctx, config)
+	accessToken, newRefreshToken, err := getAccessToken(ctx, config)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to get access token: %v", err), http.StatusInternalServerError)
 		return
+	}
+
+	// Persist a rotated refresh token so future runs keep working.
+	if newRefreshToken != "" && newRefreshToken != config.RefreshToken {
+		switch {
+		case smClient == nil:
+			log.Printf("warning: Spotify rotated the refresh token but Secret Manager is unavailable; the new token will be lost. Set GOOGLE_CLOUD_PROJECT and grant Secret Manager write access.")
+		default:
+			if aerr := addRefreshTokenVersion(ctx, smClient, projectID, secretName, newRefreshToken); aerr != nil {
+				log.Printf("warning: failed to persist rotated refresh token to '%s': %v", secretName, aerr)
+			} else {
+				log.Printf("persisted rotated Spotify refresh token as a new version of '%s'", secretName)
+			}
+		}
 	}
 
 	// Get current user ID
@@ -125,15 +172,16 @@ func SpotifyPlaylistSync(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "Successfully added %d songs to playlist '%s'", len(newSongs), playlistName)
 }
 
-// getAccessToken exchanges refresh token for access token
-func getAccessToken(ctx context.Context, config Config) (string, error) {
+// getAccessToken exchanges the refresh token for an access token. It returns the
+// access token and, when Spotify rotates it, a new refresh token (empty otherwise).
+func getAccessToken(ctx context.Context, config Config) (string, string, error) {
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", config.RefreshToken)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://accounts.spotify.com/api/token", strings.NewReader(data.Encode()))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -141,21 +189,67 @@ func getAccessToken(ctx context.Context, config Config) (string, error) {
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("token request failed: %s", body)
+		if strings.Contains(string(body), "invalid_grant") {
+			return "", "", fmt.Errorf("refresh token expired or revoked (invalid_grant): Spotify refresh tokens now expire ~6 months after authorization and cannot be refreshed past that. Re-run oauth_setup.go to re-authenticate, then add the new value as a version of the '%s' secret. Details: %s", refreshTokenSecretName(), body)
+		}
+		return "", "", fmt.Errorf("token request failed: %s", body)
 	}
 
-	var tokenResp SpotifyTokenResponse 
+	var tokenResp SpotifyTokenResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+		return "", "", err
+	}
+
+	return tokenResp.AccessToken, tokenResp.RefreshToken, nil
+}
+
+// refreshTokenSecretName returns the Secret Manager secret name that stores the
+// Spotify refresh token, overridable via SPOTIFY_REFRESH_TOKEN_SECRET.
+func refreshTokenSecretName() string {
+	if n := os.Getenv("SPOTIFY_REFRESH_TOKEN_SECRET"); n != "" {
+		return n
+	}
+	return "spotify-refresh-token"
+}
+
+// resolveProjectID determines the GCP project ID at runtime.
+func resolveProjectID(ctx context.Context) (string, error) {
+	if p := os.Getenv("GOOGLE_CLOUD_PROJECT"); p != "" {
+		return p, nil
+	}
+	if p := os.Getenv("GCP_PROJECT"); p != "" {
+		return p, nil
+	}
+	if metadata.OnGCE() {
+		return metadata.ProjectIDWithContext(ctx)
+	}
+	return "", fmt.Errorf("could not determine GCP project ID (set GOOGLE_CLOUD_PROJECT)")
+}
+
+// readLatestRefreshToken reads the latest version of the refresh-token secret.
+func readLatestRefreshToken(ctx context.Context, client *secretmanager.Client, projectID, secretName string) (string, error) {
+	name := fmt.Sprintf("projects/%s/secrets/%s/versions/latest", projectID, secretName)
+	result, err := client.AccessSecretVersion(ctx, &secretmanagerpb.AccessSecretVersionRequest{Name: name})
+	if err != nil {
 		return "", err
 	}
+	return strings.TrimSpace(string(result.Payload.Data)), nil
+}
 
-	return tokenResp.AccessToken, nil
+// addRefreshTokenVersion stores a rotated refresh token as a new secret version.
+func addRefreshTokenVersion(ctx context.Context, client *secretmanager.Client, projectID, secretName, token string) error {
+	parent := fmt.Sprintf("projects/%s/secrets/%s", projectID, secretName)
+	_, err := client.AddSecretVersion(ctx, &secretmanagerpb.AddSecretVersionRequest{
+		Parent:  parent,
+		Payload: &secretmanagerpb.SecretPayload{Data: []byte(token)},
+	})
+	return err
 }
 
 // getCurrentUserID gets the spotify user ID
@@ -279,6 +373,12 @@ func getOrCreatePlaylist(ctx context.Context, accessToken, userID, playlistName 
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("playlist list request failed with %d: %s", resp.StatusCode, body)
 		}
 
 		var result map[string]interface{}

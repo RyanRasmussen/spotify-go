@@ -174,12 +174,15 @@ echo -n "your_token" | gcloud secrets create spotify-refresh-token --data-file=-
 
 Refresh token expired or invalid. Re-run `oauth_setup.go` to get a new one. Make sure to grant all requested OAuth scopes, especially `playlist-read-private` which is required to find existing monthly playlists.
 
+Since **July 20, 2026**, Spotify [expires and rotates refresh tokens](https://developer.spotify.com/blog/2026-06-18-refresh-token-expiration): a refresh may return a new `refresh_token` (the function now saves it back to Secret Manager automatically), and tokens fully expire ~6 months after the original authorization. An `invalid_grant` error means you must re-authenticate with `oauth_setup.go` and add the new value as a version of the `spotify-refresh-token` secret. This requires the function's service account to have the `secretmanager.secretVersionAdder` role — see `DEPLOYMENT_GUIDE.md` step 2.3.
+
 ### Duplicate playlists being created
 
 If the function keeps creating new playlists instead of reusing existing ones, check that:
 1. Your refresh token has the `playlist-read-private` scope
 2. The playlist name format matches exactly (check for typos or formatting differences)
 3. The playlists are owned by the same Spotify account that authorized the app
+4. Deploy with `--max-instances=1` and `--concurrency=1` so overlapping runs (e.g. scheduler + manual trigger) can't each create a new playlist
 
 ### Function not running
 
